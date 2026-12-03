@@ -20,8 +20,12 @@ import {
   isValidSlug,
   sourcePath,
 } from './paths';
-import { notesApiMayRemove, outsideAgentScopeResponse } from './notes-api-auth';
-import type { NotesApiClient } from './notes-api-auth';
+import {
+  NOTES_BOT_NAMES,
+  notesApiMayWrite,
+  outsideBotScopeResponse,
+} from './notes-api-auth';
+import type { NotesApiClient, NotesBot } from './notes-api-auth';
 import { claimsReservedNoteRoot, NOTES_COLLECTION } from './registry';
 import { parseContentDocument, serializeContentDocument } from './serializers';
 import { ContentConflictError, ContentNotFoundError } from './types';
@@ -336,6 +340,7 @@ export async function handleReadNote(
 export async function handleCreateNote(
   provider: NotesStore,
   request: Request,
+  client: NotesApiClient = 'plugin',
 ): Promise<Response> {
   const body = await readWriteBody(request);
   if (isResponse(body)) return body;
@@ -343,6 +348,9 @@ export async function handleCreateNote(
 
   const resolved = resolveNotePath(body.path);
   if (!resolved) return invalidPath();
+  if (!notesApiMayWrite(client, resolved.publicPath)) {
+    return outsideBotScopeResponse(client);
+  }
   if (claimsReservedNoteRoot(resolved)) return reservedPath();
   const retired = await retiredResponse(provider, resolved.publicPath, {
     write: true,
@@ -396,9 +404,13 @@ export async function handleUpdateNote(
   provider: NotesStore,
   pathParam: string,
   request: Request,
+  client: NotesApiClient = 'plugin',
 ): Promise<Response> {
   const resolved = resolveNotePath(pathParam);
   if (!resolved) return invalidPath();
+  if (!notesApiMayWrite(client, resolved.publicPath)) {
+    return outsideBotScopeResponse(client);
+  }
 
   const body = await readWriteBody(request);
   if (isResponse(body)) return body;
@@ -636,10 +648,10 @@ export async function handleMoveNote(
   if (isGardenRoot(source) || isGardenRoot(target)) return rootNoteResponse();
   if (source.storePath === target.storePath) return samePathResponse();
   if (
-    !notesApiMayRemove(client, source.publicPath) ||
-    !notesApiMayRemove(client, target.publicPath)
+    !notesApiMayWrite(client, source.publicPath) ||
+    !notesApiMayWrite(client, target.publicPath)
   ) {
-    return outsideAgentScopeResponse();
+    return outsideBotScopeResponse(client);
   }
   if (claimsReservedNoteRoot(target, source)) return reservedPath();
 
@@ -731,8 +743,8 @@ export async function handleDeleteNote(
   const resolved = resolveNotePath(pathParam);
   if (!resolved) return invalidPath();
   if (isGardenRoot(resolved)) return rootNoteResponse();
-  if (!notesApiMayRemove(client, resolved.publicPath)) {
-    return outsideAgentScopeResponse();
+  if (!notesApiMayWrite(client, resolved.publicPath)) {
+    return outsideBotScopeResponse(client);
   }
 
   const body = await readOptionalObject(request);
@@ -791,8 +803,8 @@ export async function handleRestoreNote(
   const resolved = resolveNotePath(body.path);
   if (!resolved) return invalidPath();
   if (isGardenRoot(resolved)) return rootNoteResponse();
-  if (!notesApiMayRemove(client, resolved.publicPath)) {
-    return outsideAgentScopeResponse();
+  if (!notesApiMayWrite(client, resolved.publicPath)) {
+    return outsideBotScopeResponse(client);
   }
 
   const live = await provider.readFile(resolved.storePath);
@@ -866,14 +878,42 @@ export async function handleRestoreNote(
 }
 
 /**
+ * Whether a bot may file an image under `/images/notes/<folder>/`. The folder
+ * is only a note's file name, so an allowed `note` path is not enough: the
+ * name must not be the shared `uploads`, another bot's, or that of a note
+ * outside the bot's folders.
+ */
+async function botMayUseMediaFolder(
+  provider: NotesStore,
+  bot: NotesBot,
+  folder: string,
+): Promise<boolean> {
+  if (folder === bot) return true;
+  if (folder === 'uploads' || NOTES_BOT_NAMES.some((name) => name === folder)) {
+    return false;
+  }
+  const entries = await readEntries(provider, NOTES_COLLECTION);
+  return entries
+    .filter((entry) => entry.id === folder)
+    .every((entry) => {
+      const resolved = resolveNotePath(entry.path);
+      return resolved !== null && notesApiMayWrite(bot, resolved.publicPath);
+    });
+}
+
+/**
  * Stores one uploaded image under the same keys Studio uses and answers with
  * its public URL. The optional `note` field names the note the image is for;
  * its file name becomes the image's folder, as in Studio. The image is not
  * tied to the note otherwise: reference the returned `url` in the Markdown.
+ *
+ * A bot's `note` must be a path it may write, and without one the image goes
+ * under the bot's own name instead of the shared `uploads/`.
  */
 export async function handleUploadNoteImage(
   provider: NotesStore,
   request: Request,
+  client: NotesApiClient = 'plugin',
 ): Promise<Response> {
   let form: FormData;
   try {
@@ -894,7 +934,16 @@ export async function handleUploadNoteImage(
   if (typeof noteField === 'string' && noteField.trim()) {
     const resolved = resolveNotePath(noteField);
     if (!resolved) return invalidPath();
+    if (!notesApiMayWrite(client, resolved.publicPath)) {
+      return outsideBotScopeResponse(client);
+    }
     folder = resolved.slug;
+  }
+  if (client !== 'plugin') {
+    folder ||= client;
+    if (!(await botMayUseMediaFolder(provider, client, folder))) {
+      return outsideBotScopeResponse(client);
+    }
   }
 
   const upload = await storeNoteImage(

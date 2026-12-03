@@ -4,20 +4,48 @@ import { json } from '../core/http';
 import { firstConfiguredSecret } from '../core/secrets';
 
 /**
+ * The bots that have their own token. The name is also the slug of the bot's
+ * folder page and what the Worker logs call it.
+ *
+ * `folders` are the garden paths the bot may write: everything under each one,
+ * and the folder page beside it (`bots/cmo/…` and `bots/cmo.md`). `secrets`
+ * are read in order and the first configured one is the bot's only token.
+ *
+ * Transitional: Megumin's `megumin` folder and the `NOTES_AGENT_TOKEN` name
+ * predate `bots/`. Remove the folder once the notes have moved to
+ * `bots/megumin/`; the name can be retired when the secret is set under
+ * `NOTES_AGENT_TOKEN_MEGUMIN`.
+ */
+const NOTES_BOTS = {
+  megumin: {
+    secrets: ['NOTES_AGENT_TOKEN_MEGUMIN', 'NOTES_AGENT_TOKEN'],
+    folders: ['bots/megumin', 'megumin'],
+  },
+  'app-builder': {
+    secrets: ['NOTES_AGENT_TOKEN_APP_BUILDER'],
+    folders: ['bots/app-builder'],
+  },
+  cmo: {
+    secrets: ['NOTES_AGENT_TOKEN_CMO'],
+    folders: ['bots/cmo'],
+  },
+} as const;
+
+export type NotesBot = keyof typeof NOTES_BOTS;
+
+/**
  * Who is calling the notes API. Each client has its own bearer secret, so one
- * can be rotated or switched off without touching the other.
+ * can be rotated or switched off without touching the others.
  *
  * - `plugin` (`NOTES_API_TOKEN`): the owner's sync clients, such as the
  *   Obsidian plugin. Full access.
- * - `agent` (`NOTES_AGENT_TOKEN`): an AI assistant writing on the owner's
- *   behalf. It may read, create, and update any note, but it may only delete,
- *   rename, or restore notes inside {@link AGENT_NOTES_FOLDER}. See
- *   `notesApiMayRemove`.
+ * - a {@link NotesBot}: an AI assistant writing on the owner's behalf. It may
+ *   read any note, but it may only write inside its own folders. See
+ *   `notesApiMayWrite`.
  */
-export type NotesApiClient = 'plugin' | 'agent';
+export type NotesApiClient = 'plugin' | NotesBot;
 
-/** The one folder whose notes the agent token may delete, move, or restore. */
-export const AGENT_NOTES_FOLDER = 'megumin';
+export const NOTES_BOT_NAMES = Object.keys(NOTES_BOTS) as NotesBot[];
 
 /**
  * Bearer credentials for the notes sync API.
@@ -32,12 +60,24 @@ export const AGENT_NOTES_FOLDER = 'megumin';
 function notesApiTokens(): Array<{ client: NotesApiClient; token: string }> {
   const tokens: Array<{ client: NotesApiClient; token: string }> = [];
   const plugin = firstConfiguredSecret(getServerEnv('NOTES_API_TOKEN'));
+  // The plugin is listed first, so a value also given to a bot resolves to the
+  // plugin: whoever holds it has full access, and the bot scope means
+  // nothing. The secrets must differ (docs/notes-api.md says so).
   if (plugin) tokens.push({ client: 'plugin', token: plugin });
-  const agent = firstConfiguredSecret(getServerEnv('NOTES_AGENT_TOKEN'));
-  // The plugin is listed first, so a value set in both resolves to the
-  // plugin: whoever holds it has full access, and the agent scope means
-  // nothing. The two secrets must differ (docs/notes-api.md says so).
-  if (agent) tokens.push({ client: 'agent', token: agent });
+
+  const bots = NOTES_BOT_NAMES.flatMap((client) => {
+    const token = firstConfiguredSecret(
+      ...NOTES_BOTS[client].secrets.map((name) => getServerEnv(name)),
+    );
+    return token ? [{ client, token }] : [];
+  });
+  // A value given to two bots does not say which one is calling. Picking one
+  // would let the other write into its folder, so neither is accepted.
+  tokens.push(
+    ...bots.filter(
+      (bot) => bots.filter((other) => other.token === bot.token).length === 1,
+    ),
+  );
   return tokens;
 }
 
@@ -49,7 +89,7 @@ export function notesApiDisabledResponse(): Response {
   return json(
     {
       error:
-        'The notes API is disabled because neither NOTES_API_TOKEN nor NOTES_AGENT_TOKEN is set.',
+        'The notes API is disabled because no notes API token is configured.',
       code: 'notes_api_disabled',
     },
     { status: 503 },
@@ -115,26 +155,36 @@ export async function authenticateNotesApi(
 }
 
 /**
- * Whether `client` may delete, rename, or restore the note at `publicPath`
- * (the garden path without `.md`, such as `megumin/hello`).
+ * Whether `client` may write the note at `publicPath` (the garden path without
+ * `.md`, such as `bots/cmo/hello`): create, update, delete, move, restore, or
+ * upload an image for it.
  *
- * The agent is held to its own folder. A rename counts at both ends: moving
- * one of the owner's notes into the folder and then deleting it would
- * otherwise get around the rule, and moving a note out of the folder takes it
- * out of the place the agent is allowed to clean up.
+ * A bot is held to its own folders and their folder pages. A move must pass at
+ * both ends: moving one of the owner's notes into the folder and then deleting
+ * it would otherwise get around the rule, and moving a note out would put it
+ * somewhere the bot cannot write.
  */
-export function notesApiMayRemove(
+export function notesApiMayWrite(
   client: NotesApiClient,
   publicPath: string,
 ): boolean {
   if (client === 'plugin') return true;
-  return publicPath.startsWith(`${AGENT_NOTES_FOLDER}/`);
+  return NOTES_BOTS[client].folders.some(
+    (folder) => publicPath === folder || publicPath.startsWith(`${folder}/`),
+  );
 }
 
-export function outsideAgentScopeResponse(): Response {
+export function outsideBotScopeResponse(client: NotesApiClient): Response {
+  const allowed =
+    client === 'plugin'
+      ? []
+      : NOTES_BOTS[client].folders.flatMap((folder) => [
+          `${folder}/`,
+          `${folder}.md`,
+        ]);
   return json(
     {
-      error: `The agent token may only delete, rename, or restore notes inside ${AGENT_NOTES_FOLDER}/.`,
+      error: `The ${client} token may only write to ${allowed.join(', ')}.`,
       code: 'forbidden',
     },
     { status: 403 },

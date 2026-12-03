@@ -33,6 +33,9 @@ import type {
 
 const TOKEN = 'notes-sync-token';
 const AGENT_TOKEN = 'notes-agent-token';
+const MEGUMIN_TOKEN = 'notes-megumin-token';
+const APP_BUILDER_TOKEN = 'notes-app-builder-token';
+const CMO_TOKEN = 'notes-cmo-token';
 const ADMIN_TOKEN = 'admin-panel-token';
 const SIGNING_SECRET = 'test-signing-secret-with-enough-entropy';
 const ORIGIN = 'https://oddava.me';
@@ -1549,7 +1552,7 @@ describe('notes API route', () => {
   });
 });
 
-describe('notes API agent token', () => {
+describe('notes API bot tokens', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.resetModules();
@@ -1598,7 +1601,7 @@ describe('notes API agent token', () => {
     return import('../src/lib/server/content/notes-api-route');
   }
 
-  it('accepts the plugin token and the agent token, and nothing else', async () => {
+  it('accepts the plugin token and a bot token, and nothing else', async () => {
     useBothTokens();
     vi.stubEnv('ADMIN_PANEL_TOKEN', ADMIN_TOKEN);
     installStore();
@@ -1619,7 +1622,7 @@ describe('notes API agent token', () => {
     }
   });
 
-  it('turns the API on for the agent alone when only its token is set', async () => {
+  it('turns the API on for a bot alone when only its token is set', async () => {
     vi.stubEnv('NOTES_API_TOKEN', '');
     vi.stubEnv('NOTES_AGENT_TOKEN', AGENT_TOKEN);
     installStore();
@@ -1635,7 +1638,7 @@ describe('notes API agent token', () => {
     expect(plugin.status).toBe(401);
   });
 
-  it('ignores an agent token that is still the example placeholder', async () => {
+  it('ignores a bot token that is still the example placeholder', async () => {
     vi.stubEnv('NOTES_API_TOKEN', '');
     vi.stubEnv('NOTES_AGENT_TOKEN', 'your_notes_agent_token');
     installStore();
@@ -1649,148 +1652,206 @@ describe('notes API agent token', () => {
     });
   });
 
-  it('lets the agent create and update any note, under the same revision rules', async () => {
-    useBothTokens();
-    const { provider } = installStore();
+  function useBotTokens() {
+    vi.stubEnv('NOTES_API_TOKEN', TOKEN);
+    vi.stubEnv('NOTES_AGENT_TOKEN_MEGUMIN', MEGUMIN_TOKEN);
+    vi.stubEnv('NOTES_AGENT_TOKEN_APP_BUILDER', APP_BUILDER_TOKEN);
+    vi.stubEnv('NOTES_AGENT_TOKEN_CMO', CMO_TOKEN);
+  }
+
+  async function setUp() {
+    const store = installStore();
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
-    const { notesCollectionRoute, notesEntryRoute } = await loadRoutes();
-
-    const created = await notesCollectionRoute(
-      mockContext('POST', '/api/notes', {
-        token: AGENT_TOKEN,
-        body: { path: 'megumin/hello.md', content: '# hello\n' },
-      }),
-    );
-    expect(created.status).toBe(201);
-    const revision = ((await bodyOf(created)).note as { revision: string })
-      .revision;
-    expect(info).toHaveBeenCalledWith('[notes-api] agent POST /api/notes 201');
-
-    seed(provider, 'diary/mine.md');
-    const edited = await notesEntryRoute(
-      mockContext('PUT', '/api/notes/diary/mine.md', {
-        token: AGENT_TOKEN,
-        params: { path: 'diary/mine.md' },
-        body: {
-          content: '# mine\n\nagent edit',
-          revision: 'seed-diary/mine.md',
-        },
-      }),
-    );
-    expect(edited.status).toBe(200);
-
-    // The plugin still holds the seed revision; its next push must not
-    // silently overwrite the agent's edit.
-    const stale = await notesEntryRoute(
-      mockContext('PUT', '/api/notes/diary/mine.md', {
-        token: TOKEN,
-        params: { path: 'diary/mine.md' },
-        body: {
-          content: '# mine\n\nplugin edit',
-          revision: 'seed-diary/mine.md',
-        },
-      }),
-    );
-    expect(stale.status).toBe(409);
-    expect(await bodyOf(stale)).toMatchObject({ code: 'revision_conflict' });
-    expect(info).toHaveBeenCalledWith(
-      '[notes-api] plugin PUT /api/notes/diary/mine.md 409',
-    );
-
-    const updated = await notesEntryRoute(
-      mockContext('PUT', '/api/notes/megumin/hello.md', {
-        token: AGENT_TOKEN,
-        params: { path: 'megumin/hello.md' },
-        body: { content: '# hello\n\nagain', revision },
-      }),
-    );
-    expect(updated.status).toBe(200);
-  });
-
-  it('lets the agent delete only inside megumin/', async () => {
-    useBothTokens();
-    const { provider } = installStore();
-    vi.spyOn(console, 'info').mockImplementation(() => {});
-    const { notesEntryRoute } = await loadRoutes();
-    const mine = seed(provider, 'diary/mine.md');
-    seed(provider, 'megumin.md');
-    const scratch = seed(provider, 'megumin/scratch.md');
-
-    for (const path of ['diary/mine.md', 'megumin.md']) {
-      const refused = await notesEntryRoute(
-        mockContext('DELETE', `/api/notes/${path}`, {
-          token: AGENT_TOKEN,
-          params: { path },
+    const routes = await loadRoutes();
+    const create = (token: string, path: string) =>
+      routes.notesCollectionRoute(
+        mockContext('POST', '/api/notes', {
+          token,
+          body: { path, content: '# new\n' },
         }),
       );
-      expect(refused.status).toBe(403);
-      expect(await bodyOf(refused)).toMatchObject({ code: 'forbidden' });
-    }
-    expect(provider.files.has(mine)).toBe(true);
+    const entry = (
+      method: 'GET' | 'PUT' | 'DELETE',
+      token: string,
+      path: string,
+    ) =>
+      routes.notesEntryRoute(
+        mockContext(method, `/api/notes/${path}`, {
+          token,
+          params: { path },
+          body: method === 'PUT' ? { content: '# edited\n' } : undefined,
+        }),
+      );
+    const move = (token: string, from: string, to: string) =>
+      routes.notesMoveRoute(
+        mockContext('POST', '/api/notes/move', { token, body: { from, to } }),
+      );
+    const restore = (token: string, path: string) =>
+      routes.notesRestoreRoute(
+        mockContext('POST', '/api/notes/restore', { token, body: { path } }),
+      );
+    return { ...store, info, create, entry, move, restore };
+  }
+
+  async function expectForbidden(response: Response) {
+    expect(response.status).toBe(403);
+    expect(await bodyOf(response)).toMatchObject({ code: 'forbidden' });
+  }
+
+  it.each([
+    ['megumin', MEGUMIN_TOKEN],
+    ['app-builder', APP_BUILDER_TOKEN],
+    ['cmo', CMO_TOKEN],
+  ])(
+    'lets %s write its folder and folder page, and logs its name',
+    async (bot, token) => {
+      useBotTokens();
+      const { create, entry, move, restore, info } = await setUp();
+
+      expect((await create(token, `bots/${bot}.md`)).status).toBe(201);
+      expect((await entry('PUT', token, `bots/${bot}.md`)).status).toBe(200);
+      const note = `bots/${bot}/${bot}-one.md`;
+      expect((await create(token, note)).status).toBe(201);
+      expect((await entry('PUT', token, note)).status).toBe(200);
+      const renamed = `bots/${bot}/deep/${bot}-two.md`;
+      expect((await move(token, note, renamed)).status).toBe(200);
+      expect((await entry('DELETE', token, renamed)).status).toBe(200);
+      expect((await restore(token, renamed)).status).toBe(200);
+      expect(info).toHaveBeenCalledWith(
+        `[notes-api] ${bot} POST /api/notes 201`,
+      );
+    },
+  );
+
+  it.each([
+    'diary/mine.md',
+    'bots.md',
+    'bots/cmo.md',
+    'bots/cmo/plan.md',
+    'bots/app-builder-extra/plan.md',
+    'bots/app-builder-extra.md',
+    'megumin.md',
+    'megumin/old.md',
+  ])('refuses every write by app-builder to %s', async (path) => {
+    useBotTokens();
+    const { provider, create, entry, move, restore } = await setUp();
+    const target = seed(provider, path);
+    seed(provider, 'bots/app-builder/own.md');
+    const before = [...provider.files];
+
+    await expectForbidden(await create(APP_BUILDER_TOKEN, path));
+    await expectForbidden(await entry('PUT', APP_BUILDER_TOKEN, path));
+    await expectForbidden(await entry('DELETE', APP_BUILDER_TOKEN, path));
+    await expectForbidden(await restore(APP_BUILDER_TOKEN, path));
+    await expectForbidden(
+      await move(APP_BUILDER_TOKEN, path, 'bots/app-builder/taken.md'),
+    );
+    await expectForbidden(
+      await move(APP_BUILDER_TOKEN, 'bots/app-builder/own.md', path),
+    );
+
+    expect([...provider.files]).toEqual(before);
+    expect(provider.writes).toBe(0);
     expect(provider.tombstones.size).toBe(0);
-
-    const allowed = await notesEntryRoute(
-      mockContext('DELETE', '/api/notes/megumin/scratch.md', {
-        token: AGENT_TOKEN,
-        params: { path: 'megumin/scratch.md' },
-      }),
-    );
-    expect(allowed.status).toBe(200);
-    expect(provider.files.has(scratch)).toBe(false);
-
-    const owner = await notesEntryRoute(
-      mockContext('DELETE', '/api/notes/diary/mine.md', {
-        token: TOKEN,
-        params: { path: 'diary/mine.md' },
-      }),
-    );
-    expect(owner.status).toBe(200);
+    expect(provider.redirects.size).toBe(0);
+    // Reading is not limited.
+    expect((await entry('GET', APP_BUILDER_TOKEN, path)).status).toBe(200);
+    expect(provider.files.has(target)).toBe(true);
   });
 
-  it('keeps the agent from moving notes across the megumin/ boundary or restoring outside it', async () => {
-    useBothTokens();
-    const { provider } = installStore();
-    vi.spyOn(console, 'info').mockImplementation(() => {});
-    const { notesMoveRoute, notesRestoreRoute } = await loadRoutes();
-    const mine = seed(provider, 'diary/mine.md');
-    seed(provider, 'megumin/draft-one.md');
+  it('refuses a bot create or update of the Notes root', async () => {
+    useBotTokens();
+    const { provider, create, entry } = await setUp();
+    seed(provider, 'index.md');
+    await expectForbidden(await create(CMO_TOKEN, 'index.md'));
+    await expectForbidden(await entry('PUT', CMO_TOKEN, 'index.md'));
+    expect(provider.writes).toBe(0);
+  });
 
-    for (const body of [
-      { from: 'diary/mine.md', to: 'megumin/mine.md' },
-      { from: 'megumin/draft-one.md', to: 'diary/draft-one.md' },
-    ]) {
-      const refused = await notesMoveRoute(
-        mockContext('POST', '/api/notes/move', { token: AGENT_TOKEN, body }),
-      );
-      expect(refused.status).toBe(403);
+  it('keeps the other bots out of each other’s folders and the diary', async () => {
+    useBotTokens();
+    const { create } = await setUp();
+    for (const [token, path] of [
+      [MEGUMIN_TOKEN, 'bots/cmo/a.md'],
+      [MEGUMIN_TOKEN, 'diary/a.md'],
+      [CMO_TOKEN, 'bots/megumin/a.md'],
+      [CMO_TOKEN, 'megumin/a.md'],
+      [CMO_TOKEN, 'diary/a.md'],
+    ] as const) {
+      await expectForbidden(await create(token, path));
     }
-    expect(provider.files.has(mine)).toBe(true);
+  });
 
-    const inside = await notesMoveRoute(
-      mockContext('POST', '/api/notes/move', {
-        token: AGENT_TOKEN,
-        body: { from: 'megumin/draft-one.md', to: 'megumin/sub/draft-one.md' },
-      }),
-    );
-    expect(inside.status).toBe(200);
+  it('leaves the plugin token with full access', async () => {
+    useBotTokens();
+    const { create, entry, move } = await setUp();
+    expect((await create(TOKEN, 'diary/mine.md')).status).toBe(201);
+    expect((await create(TOKEN, 'bots/cmo/plan.md')).status).toBe(201);
+    expect(
+      (await move(TOKEN, 'bots/cmo/plan.md', 'diary/plan.md')).status,
+    ).toBe(200);
+    expect((await entry('DELETE', TOKEN, 'diary/mine.md')).status).toBe(200);
+  });
 
-    provider.tombstones.set('diary/gone', {
-      content: '# gone\n',
-      enc: 'utf8',
-      rev: 'r-gone',
-      createdAt: '2026-01-01T00:00:00.000Z',
-      updatedAt: '2026-01-01T00:00:00.000Z',
-      deletedAt: '2026-10-30T00:00:00.000Z',
-      draft: false,
+  it('lets Megumin keep publishing under megumin/ and move into bots/', async () => {
+    useBothTokens();
+    const { provider, create, entry, move } = await setUp();
+    seed(provider, 'megumin.md');
+    seed(provider, 'megumin/first.md');
+
+    expect((await create(AGENT_TOKEN, 'megumin/today.md')).status).toBe(201);
+    expect((await entry('PUT', AGENT_TOKEN, 'megumin.md')).status).toBe(200);
+
+    for (const [from, to] of [
+      ['megumin/first.md', 'bots/megumin/first.md'],
+      ['megumin/today.md', 'bots/megumin/today.md'],
+      ['megumin.md', 'bots/megumin.md'],
+    ] as const) {
+      expect((await move(AGENT_TOKEN, from, to)).status).toBe(200);
+    }
+    expect(provider.redirects.get('megumin')).toBe('bots/megumin');
+    expect(provider.redirects.get('megumin/first')).toBe('bots/megumin/first');
+
+    const stale = await entry('PUT', AGENT_TOKEN, 'megumin.md');
+    expect(stale.status).toBe(409);
+    expect(await bodyOf(stale)).toMatchObject({
+      code: 'moved',
+      location: 'bots/megumin.md',
     });
-    const restore = await notesRestoreRoute(
-      mockContext('POST', '/api/notes/restore', {
-        token: AGENT_TOKEN,
-        body: { path: 'diary/gone.md' },
-      }),
-    );
-    expect(restore.status).toBe(403);
-    expect(provider.tombstones.has('diary/gone')).toBe(true);
+  });
+
+  it('prefers NOTES_AGENT_TOKEN_MEGUMIN over the old NOTES_AGENT_TOKEN', async () => {
+    useBothTokens();
+    vi.stubEnv('NOTES_AGENT_TOKEN_MEGUMIN', MEGUMIN_TOKEN);
+    const { create, entry } = await setUp();
+
+    expect((await entry('GET', AGENT_TOKEN, 'a.md')).status).toBe(401);
+    expect((await create(MEGUMIN_TOKEN, 'megumin/a.md')).status).toBe(201);
+    expect((await create(MEGUMIN_TOKEN, 'bots/megumin/b.md')).status).toBe(201);
+  });
+
+  it('keeps the old name working while the new one is a placeholder', async () => {
+    useBothTokens();
+    vi.stubEnv('NOTES_AGENT_TOKEN_MEGUMIN', 'your_megumin_notes_token');
+    const { create } = await setUp();
+    expect((await create(AGENT_TOKEN, 'bots/megumin/a.md')).status).toBe(201);
+  });
+
+  it('rejects a value shared by two bots', async () => {
+    useBotTokens();
+    vi.stubEnv('NOTES_AGENT_TOKEN_CMO', APP_BUILDER_TOKEN);
+    const { create } = await setUp();
+
+    const shared = await create(APP_BUILDER_TOKEN, 'bots/app-builder/a.md');
+    expect(shared.status).toBe(401);
+    expect((await create(MEGUMIN_TOKEN, 'bots/megumin/a.md')).status).toBe(201);
+  });
+
+  it('gives a value shared with the plugin full access', async () => {
+    useBotTokens();
+    vi.stubEnv('NOTES_AGENT_TOKEN_CMO', TOKEN);
+    const { create } = await setUp();
+    expect((await create(TOKEN, 'diary/a.md')).status).toBe(201);
   });
 });
 
@@ -1847,6 +1908,7 @@ describe('notes API image upload', () => {
     }));
     vi.stubEnv('NOTES_API_TOKEN', TOKEN);
     vi.stubEnv('NOTES_AGENT_TOKEN', AGENT_TOKEN);
+    vi.stubEnv('NOTES_AGENT_TOKEN_CMO', CMO_TOKEN);
     vi.spyOn(console, 'info').mockImplementation(() => {});
     return { provider, lock };
   }
@@ -1901,16 +1963,76 @@ describe('notes API image upload', () => {
     expect(lock).toHaveBeenCalledTimes(2);
   });
 
-  it('files an image without a note under uploads/ and types it by its bytes, not its name', async () => {
+  it('files a plugin image without a note under uploads/ and types it by its bytes, not its name', async () => {
     installStore();
     const notesMediaRoute = await loadRoute();
     const form = new FormData();
     form.set('file', image([0xff, 0xd8, 0xff, 0xe0], 'photo.png', 'image/png'));
-    const response = await notesMediaRoute(uploadContext(form, AGENT_TOKEN));
+    const response = await notesMediaRoute(uploadContext(form, TOKEN));
     expect(response.status).toBe(201);
     const media = (await bodyOf(response)).media as Record<string, unknown>;
     expect(media.url).toMatch(/^\/images\/notes\/uploads\/photo-[\w-]+\.jpg$/);
     expect(media.type).toBe('image/jpeg');
+  });
+
+  function pngForm(note?: string) {
+    const form = new FormData();
+    form.set('file', image([...PNG, 0], 'a.png', 'image/png'));
+    if (note) form.set('note', note);
+    return form;
+  }
+
+  it('files a bot image without a note under the bot, not uploads/', async () => {
+    installStore();
+    const notesMediaRoute = await loadRoute();
+    for (const [token, bot] of [
+      [AGENT_TOKEN, 'megumin'],
+      [CMO_TOKEN, 'cmo'],
+    ] as const) {
+      const response = await notesMediaRoute(uploadContext(pngForm(), token));
+      expect(response.status).toBe(201);
+      const media = (await bodyOf(response)).media as Record<string, unknown>;
+      expect(media.url).toMatch(new RegExp(`^/images/notes/${bot}/a-`));
+    }
+  });
+
+  it('refuses a bot image for a note or media folder outside its scope', async () => {
+    const { provider } = installStore();
+    const path = 'src/content/notes/diary/night-sky.md';
+    provider.files.set(path, {
+      path,
+      content: '# night sky\n',
+      encoding: 'utf8',
+      byteLength: 12,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      revision: 'seed',
+    });
+    const notesMediaRoute = await loadRoute();
+
+    for (const note of [
+      'diary/other.md',
+      'bots/megumin/other.md',
+      'megumin/other.md',
+      // Allowed paths whose file name would pick someone else's image folder.
+      'bots/cmo/uploads.md',
+      'bots/cmo/megumin.md',
+      'bots/cmo/app-builder.md',
+      'bots/cmo/night-sky.md',
+    ]) {
+      const response = await notesMediaRoute(
+        uploadContext(pngForm(note), CMO_TOKEN),
+      );
+      expect(response.status, note).toBe(403);
+      expect(await bodyOf(response)).toMatchObject({ code: 'forbidden' });
+    }
+    expect(provider.binaries.size).toBe(0);
+
+    for (const note of ['bots/cmo.md', 'bots/cmo/launch.md']) {
+      const response = await notesMediaRoute(
+        uploadContext(pngForm(note), CMO_TOKEN),
+      );
+      expect(response.status, note).toBe(201);
+    }
   });
 
   it('rejects SVG, text dressed as a PNG, a missing file, and a bad note path', async () => {

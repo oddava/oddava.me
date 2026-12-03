@@ -7,20 +7,23 @@ and still uses its session cookie. Renames and deletes made here do not show
 up in Studio's file tree: a renamed note is just the note at its new path, and
 a deleted note is in the trash, not the garden.
 
-The API is off until `NOTES_API_TOKEN` or `NOTES_AGENT_TOKEN` is set. Until
-then every route answers `503` with `{"code":"notes_api_disabled"}`. A
-placeholder such as `your_notes_api_token` counts as unset, same as the other
-secrets in `.env.example`.
+The API is off until at least one of the tokens below is set. Until then every
+route answers `503` with `{"code":"notes_api_disabled"}`. A placeholder such as
+`your_notes_api_token` counts as unset, same as the other secrets in
+`.env.example`.
 
-There are two credentials, one per kind of client, so each can be rotated or
-revoked without touching the other:
+Each client has its own credential, so each can be rotated or revoked without
+touching the others:
 
-| Secret              | Client   | Can do                                                                                  |
-| ------------------- | -------- | --------------------------------------------------------------------------------------- |
-| `NOTES_API_TOKEN`   | `plugin` | Everything on this page.                                                                |
-| `NOTES_AGENT_TOKEN` | `agent`  | Read, create, update, upload images. Delete, move, restore only notes under `megumin/`. |
+| Secret                          | Client        | Can write                                                                 |
+| ------------------------------- | ------------- | ------------------------------------------------------------------------- |
+| `NOTES_API_TOKEN`               | `plugin`      | Everything on this page.                                                  |
+| `NOTES_AGENT_TOKEN_MEGUMIN`     | `megumin`     | `bots/megumin/`, `bots/megumin.md`; for now also `megumin/`, `megumin.md` |
+| `NOTES_AGENT_TOKEN_APP_BUILDER` | `app-builder` | `bots/app-builder/`, `bots/app-builder.md`                                |
+| `NOTES_AGENT_TOKEN_CMO`         | `cmo`         | `bots/cmo/`, `bots/cmo.md`                                                |
+| `NOTES_AGENT_TOKEN`             | `megumin`     | Old name for Megumin's token.                                             |
 
-See [The agent token](#the-agent-token).
+Every token can read every note. See [Bot tokens](#bot-tokens).
 
 ## Set the token
 
@@ -41,15 +44,21 @@ Wrangler prompts for the value so it does not land in the shell history.
 Setting the secret redeploys the Worker. Do not commit the value, and do not
 reuse `ADMIN_PANEL_TOKEN`. A leaked plugin token should not also open Studio.
 
-The agent token is set the same way, with its own value:
+Each bot token is set the same way, with its own value:
 
 ```bash
-pnpm exec wrangler secret put NOTES_AGENT_TOKEN
+pnpm exec wrangler secret put NOTES_AGENT_TOKEN_MEGUMIN
+pnpm exec wrangler secret put NOTES_AGENT_TOKEN_APP_BUILDER
+pnpm exec wrangler secret put NOTES_AGENT_TOKEN_CMO
 ```
 
-To revoke it, run `pnpm exec wrangler secret delete NOTES_AGENT_TOKEN`. The
-plugin keeps working. Do not give both secrets the same value: the server
-checks the plugin token first, so that value would have full access.
+To revoke one, run `pnpm exec wrangler secret delete <NAME>`. The other clients
+keep working. To revoke Megumin, delete both `NOTES_AGENT_TOKEN_MEGUMIN` and
+`NOTES_AGENT_TOKEN`, or the old one starts working again.
+
+Do not give two secrets the same value. The server checks the plugin token
+first, so a bot value equal to it would have full access. A value shared by two
+bots does not say which one is calling, so it is rejected with `401`.
 
 The API also needs the usual note store (Redis) and `COMMUNITY_SIGNING_SECRET`.
 Rate limiting signs the client IP with that secret, so a missing or
@@ -61,7 +70,7 @@ bearer token is right.
 Send a token on every request:
 
 ```
-Authorization: Bearer <NOTES_API_TOKEN or NOTES_AGENT_TOKEN>
+Authorization: Bearer <your client's token>
 ```
 
 There is no cookie and no same-origin check on these routes. Obsidian and a
@@ -79,39 +88,66 @@ secret's length nor which token a guess was checked against shows in how fast
 the `401` comes back.
 
 Requests are limited to 120 per minute per IP address. The limit is checked
-before the token, so the plugin and the agent share it when they run on the
+before the token, so the plugin and the bots share it when they run on the
 same machine. Over the limit the response is `429` with `Retry-After`.
 
 Every write (`POST`, `PUT`, `DELETE`) logs one line to the Worker logs with
 the client, method, path, and status, for example
-`[notes-api] agent PUT /api/notes/megumin/hello.md 200`. Bodies and headers
+`[notes-api] cmo PUT /api/notes/bots/cmo/hello.md 200`. Bodies and headers
 are never logged. Read them with `pnpm exec wrangler tail` or in the
 Cloudflare dashboard under the Worker's logs.
 
-## The agent token
+## Bot tokens
 
-`NOTES_AGENT_TOKEN` is for an AI assistant that writes on the owner's behalf.
-It uses the same endpoints, bodies, and revision rules as the plugin. The only
-difference is what it may remove:
+A bot token is for an AI assistant that writes on the owner's behalf. It uses
+the same endpoints, bodies, and revision rules as the plugin. The difference is
+where it may write:
 
-- It may `GET`, `POST` (create), and `PUT` (update) any note, and upload
-  images.
-- It may `DELETE` and `POST /api/notes/restore` only notes whose path starts
-  with `megumin/`. `megumin.md` itself (the folder page) is outside that.
-- It may `POST /api/notes/move` only when both `from` and `to` are under
-  `megumin/`. Otherwise it could move one of the owner's notes into the
-  folder and then delete it, or take one of its own notes out of the folder
-  it is allowed to clean up.
+- It may `GET` the list and any note, so it can read what it links to.
+- It may create, update, delete, move, and restore only the notes in its own
+  folder (`bots/<bot>/`, at any depth) and its folder page (`bots/<bot>.md`).
+- It may `POST /api/notes/move` only when both `from` and `to` are among those
+  paths. Otherwise it could move one of the owner's notes into the folder and
+  then delete it, or put one of its own notes in another bot's folder.
+- Its image uploads are limited the same way. `note`, when sent, must be one of
+  those paths, and its file name must not be `uploads`, another bot's name, or
+  the name of a note the bot cannot write, because the file name alone picks
+  the image folder. Without `note` the image goes under `/images/notes/<bot>/`,
+  not the shared `uploads/`.
 
-Anything else is `403` with `code: "forbidden"`, and nothing is written.
+Anything else is `403` with `code: "forbidden"`, and nothing is written. That
+includes `bots.md`, which belongs to the owner.
 
-Updates use the same revisions as the plugin. When the agent edits a note,
-its revision changes, so the plugin's next sync sees the new revision in
+The folder page follows the same rule as the notes beside it, so a bot can add a
+link to its page after publishing. Deleting it is still refused while the folder
+has notes (`409` `folder_not_empty`).
+
+Updates use the same revisions as the plugin. When a bot edits a note, its
+revision changes, so the plugin's next sync sees the new revision in
 `GET /api/notes` and pulls the note. A plugin push that still carries the old
-revision gets `409 revision_conflict` instead of overwriting the agent's edit.
-The same holds the other way round. The agent should always send the
-`revision` it last read on `PUT`, so it cannot overwrite an edit it has not
-seen.
+revision gets `409 revision_conflict` instead of overwriting the bot's edit.
+The same holds the other way round. A bot should always send the `revision` it
+last read on `PUT`, so it cannot overwrite an edit it has not seen.
+
+### Megumin's transition to `bots/`
+
+Megumin's notes started at `megumin/` with the folder page `megumin.md`, under
+the secret `NOTES_AGENT_TOKEN`. Both still work, so publishing does not break
+before the notes move.
+
+- `NOTES_AGENT_TOKEN` is read only when `NOTES_AGENT_TOKEN_MEGUMIN` is not set.
+  Setting the new name with a new value stops the old value at once, so update
+  Megumin's client at the same time. The old secret can then be deleted.
+- Megumin's token may write both `megumin` and `bots/megumin`, which makes the
+  one-time move legal: `POST /api/notes/move` for each `megumin/<slug>.md` to
+  `bots/megumin/<slug>.md`, and for `megumin.md` to `bots/megumin.md`. Each move
+  records the public redirect.
+- After the move, point Megumin's publishing routine at `bots/megumin/`.
+  Updating `megumin.md` answers `409` `moved`, but a `POST` of a new name under
+  `megumin/` would still create it there.
+- Follow-up, once the notes have moved: remove `megumin` from Megumin's folders
+  in `src/lib/server/content/notes-api-auth.ts`, and the `NOTES_AGENT_TOKEN`
+  alias once nothing uses that secret.
 
 ## Notes are still the Redis notes
 
@@ -357,9 +393,9 @@ Upload an image:
 
 ```bash
 curl -s https://oddava.me/api/notes/media \
-  -H "Authorization: Bearer $NOTES_AGENT_TOKEN" \
+  -H "Authorization: Bearer $NOTES_AGENT_TOKEN_MEGUMIN" \
   -F "file=@night-sky.png" \
-  --form-string "note=megumin/night-sky.md"
+  --form-string "note=bots/megumin/night-sky.md"
 ```
 
 ```json
@@ -379,7 +415,9 @@ curl -s https://oddava.me/api/notes/media \
 - `note` (optional) is the path of the note the image is for. Only its file
   name is used, as the image's folder, the same way Studio files uploads
   (`/images/notes/<note-file-name>/...`). The note does not have to exist yet.
-  Without it the image goes under `/images/notes/uploads/`.
+  Without it the image goes under `/images/notes/uploads/`, or under
+  `/images/notes/<bot>/` for a [bot token](#bot-tokens), which also limits what
+  `note` may be.
 - The stored name is the upload's name, lowercased and kebab-cased, plus a
   random UUID. A URL never changes what it points at, so it is cached for a
   year.
@@ -431,7 +469,7 @@ single newlines kept as line breaks). For images and diagrams:
 | `400`  | `missing_file`              | Image upload without a `file` field.                                            |
 | `400`  | `invalid_media`             | The upload is not a PNG, JPEG, WebP, or GIF (judged by its bytes).              |
 | `401`  | `unauthorized`              | Missing or wrong bearer token.                                                  |
-| `403`  | `forbidden`                 | Agent token deleting, moving, or restoring a note outside `megumin/`.           |
+| `403`  | `forbidden`                 | A bot token writing outside its own folder.                                     |
 | `404`  | `not_found`                 | No live note, no redirect, and nothing in the trash at that path.               |
 | `405`  | `method_not_allowed`        | A method this URL does not implement. `Allow` lists the ones it does.           |
 | `409`  | `path_exists`               | Create, move, or restore, but that path is already a live note.                 |
@@ -443,7 +481,7 @@ single newlines kept as line breaks). For images and diagrams:
 | `410`  | `gone`                      | The note is in the trash. `note` includes `deletedAt` and, on `GET`, `content`. |
 | `413`  | `payload_too_large`         | Body is over 1 MB, or an image is over 5 MB.                                    |
 | `429`  | `rate_limited`              | More than 120 requests in a minute.                                             |
-| `503`  | `notes_api_disabled`        | Neither `NOTES_API_TOKEN` nor `NOTES_AGENT_TOKEN` is set.                       |
+| `503`  | `notes_api_disabled`        | No notes API token is set.                                                      |
 | `503`  | `content_store_unavailable` | Redis is not configured or could not be reached.                                |
 | `503`  | `content_busy`              | Another save holds the content lock. `Retry-After: 1`.                          |
 | `503`  | `rate_limit_unavailable`    | Rate limiting could not run (usually the signing secret or Redis).              |

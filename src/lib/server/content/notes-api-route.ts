@@ -180,10 +180,10 @@ export function notesCollectionRoute(context: APIContext): Promise<Response> {
   return dispatch(
     context.request,
     { allowed: COLLECTION_METHODS, mutation },
-    (provider, request) =>
+    (provider, request, client) =>
       request.method === 'GET'
         ? handleListNotes(provider)
-        : handleCreateNote(provider, request),
+        : handleCreateNote(provider, request, client),
   );
 }
 
@@ -203,7 +203,7 @@ export function notesEntryRoute(context: APIContext): Promise<Response> {
       if (request.method === 'GET') return handleReadNote(provider, path);
       if (request.method === 'DELETE')
         return handleDeleteNote(provider, path, request, client);
-      return handleUpdateNote(provider, path, request);
+      return handleUpdateNote(provider, path, request, client);
     },
   );
 }
@@ -239,6 +239,7 @@ export function notesMediaRoute(context: APIContext): Promise<Response> {
       maxBytes: MAX_NOTES_MEDIA_REQUEST_BYTES,
       tooLarge: 'Images are limited to 5 MB.',
     },
-    (provider, request) => handleUploadNoteImage(provider, request),
+    (provider, request, client) =>
+      handleUploadNoteImage(provider, request, client),
   );
 }
