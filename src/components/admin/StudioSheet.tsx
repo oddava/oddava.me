@@ -101,8 +101,9 @@ export default function StudioSheet({
 
   // Captured on `document`, so Escape closes this sheet and stops there — the
   // workspace's own Escape handler would otherwise close the file drawer out
-  // from under it.
-  useEffect(() => {
+  // from under it. A layout effect, so the sheet listens from the moment it is
+  // there: an ordinary one waits for a paint and drops an Escape pressed first.
+  useLayoutEffect(() => {
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Tab') {

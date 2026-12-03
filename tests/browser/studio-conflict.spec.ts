@@ -232,3 +232,57 @@ test('a newer version waits for an author who is typing, even when all is saved'
   });
   expect(before.endsWith('Written in Obsidian.')).toBe(true);
 });
+
+// Escape right behind a dialog is lost only on a busy machine, so both are
+// staged inside one task of the page: opened, rendered, never painted.
+async function escapeBeforePaint(page: Page, open: 'compare' | 'shortcuts') {
+  await page.evaluate(async (open) => {
+    if (open === 'compare')
+      Array.from(document.querySelectorAll('button'))
+        .find((button) => button.textContent === 'See what changed')!
+        .click();
+    else
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: '/',
+          ctrlKey: true,
+          bubbles: true,
+        }),
+      );
+    // Microtasks only: the dialog renders, but no frame is drawn.
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    if (!document.querySelector('[role=dialog]'))
+      throw new Error('the dialog did not render');
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    );
+  }, open);
+}
+
+test('the comparison closes on an Escape pressed before it was painted', async ({
+  page,
+}) => {
+  const store = await setup(page);
+  store.revision = 'r2';
+  store.body = '# Shared note\n\nTheir draft.\n';
+  await typeAtEnd(page, ' Mine.');
+  await expect(banner(page)).toContainText(
+    'Someone edited this note elsewhere',
+  );
+
+  await escapeBeforePaint(page, 'compare');
+  await expect(page.getByRole('dialog', { name: 'What changed' })).toHaveCount(
+    0,
+  );
+});
+
+test('the shortcut sheet closes on an Escape pressed before it was painted', async ({
+  page,
+}) => {
+  await setup(page);
+  await editor(page).focus();
+  await escapeBeforePaint(page, 'shortcuts');
+  await expect(
+    page.getByRole('dialog', { name: 'Keyboard shortcuts' }),
+  ).toHaveCount(0);
+});

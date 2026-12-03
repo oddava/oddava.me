@@ -1,5 +1,5 @@
 import { createPortal } from 'preact/compat';
-import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
+import { useLayoutEffect, useRef } from 'preact/hooks';
 import { altShortcut, historyShortcuts, shortcut } from './studioHelpers';
 import { Icon } from './studioIcons';
 
@@ -94,7 +94,8 @@ export default function StudioShortcuts({ open, onClose }: Props) {
     return () => previous?.focus({ preventScroll: true });
   }, [open]);
 
-  useEffect(() => {
+  // Listening as soon as the sheet is there, not a paint later.
+  useLayoutEffect(() => {
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape') return;
