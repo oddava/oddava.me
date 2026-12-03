@@ -131,6 +131,54 @@ test('replace all is one undo step and saves the replaced Markdown', async ({
   await expect(editor).not.toContainText('pebble');
 });
 
+// Both races below are lost only on a busy machine, so each is staged inside
+// one task of the page rather than left to timing.
+
+test('the find bar hears a search typed before the page has painted', async ({
+  page,
+}) => {
+  const { editor } = await setup(page);
+  await page.evaluate(async () => {
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }),
+    );
+    // Microtasks only: the bar renders, but no frame is drawn.
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    const box = document.querySelector<HTMLInputElement>(
+      '[role=search] input',
+    )!;
+    box.value = 'needle';
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await expect(editor.locator('.studio-find-match')).toHaveCount(5);
+  await expect(
+    page.getByRole('search', { name: 'Find in note' }).getByRole('status'),
+  ).toHaveText('1 of 5');
+});
+
+test('Control+Home beats the late report of the click before it', async ({
+  page,
+}) => {
+  const { editor } = await setup(page);
+  await editor.evaluate(async (dom) => {
+    // What a click does at once; `selectionchange` has yet to be delivered.
+    getSelection()!.collapse(dom.querySelectorAll('p')[3].firstChild, 5);
+    dom.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Home',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  });
+  await page.keyboard.type('!');
+  await expect(editor.getByRole('heading', { name: 'Long note' })).toHaveText(
+    '!Long note',
+  );
+});
+
 test('the outline lists headings, jumps, follows the scroll and closes with Esc', async ({
   page,
 }) => {

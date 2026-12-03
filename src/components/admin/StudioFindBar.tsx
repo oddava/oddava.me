@@ -18,9 +18,13 @@ interface Props {
 /** The plugin's state, re-read on every transaction but only re-rendered when it changed. */
 function useFindState(editor: Editor): FindState | undefined {
   const [state, setState] = useState(() => findKey.getState(editor.state));
-  useEffect(() => {
+  // A layout effect: an ordinary one waits for a paint, and a search typed (or
+  // seeded by the selection) before it would never reach the bar, which then
+  // says "No matches" over a page full of highlights.
+  useLayoutEffect(() => {
     const read = () => setState(findKey.getState(editor.state));
     editor.on('transaction', read);
+    read();
     return () => void editor.off('transaction', read);
   }, [editor]);
   return state;

@@ -55,6 +55,15 @@ export function richKeyDown(
     deleteBlockAt,
   } = context;
   if (event.isComposing || editor.view.composing) return false;
+  // The browser moves the caret at once but reports it (`selectionchange`)
+  // later, so a key pressed right after a click can find the old selection
+  // here. Read the page's caret before acting on it: Mod+Home on a stale one
+  // changes nothing, and the late report then puts the caret back where the
+  // click was. ProseMirror only does this itself when a read is already
+  // scheduled, and has no public call for it.
+  (
+    editor.view as unknown as { domObserver: { flush: () => void } }
+  ).domObserver.flush();
   const mod = isMod(event);
   // Every Escape this keymap consumes stops here: the page's own Escape
   // (find, focus mode) is the next layer out and must not also take it.
